@@ -16,27 +16,27 @@ class CustomerKYC extends Controller
 
     public function index()
     {
-        $nextId = ((int) CustomerKYCModel::max('id')) + 1;
-
         return view('welcome', [
-            'rows'           => CustomerKYCModel::latest()->get(),
-            'nextCustomerId' => $this->customerID($nextId),
+            'rows' => CustomerKYCModel::latest()->get(),
         ]);
     }
 
     public function store(Request $request)
     {
-        // NOTE: uuid/client_uuid are validated as strings (not strict uuid)
-        // so that a browser-generated fallback UUID never 422s.
-        // customer_id is accepted so the client payload validates cleanly,
-        // but the authoritative customer_id is always generated server-side.
+        // uuid / client_uuid are validated as strings (not strict uuid) so a
+        // browser-generated fallback UUID never 422s.
+        // customer_id is intentionally NOT accepted — it is always generated
+        // server-side from the row's primary key.
         $validated = $request->validate([
             'uuid'        => 'nullable|string|max:36|required_without:client_uuid',
             'client_uuid' => 'nullable|string|max:36|required_without:uuid',
-            'customer_id' => 'nullable|string|max:50',
             'fname'       => 'required|string|max:100',
             'lname'       => 'required|string|max:100',
-            'dob'         => 'required|date|before:2011-01-01',
+            'dob'         => [
+                'required',
+                'date',
+                'before:' . now()->subYears(15)->toDateString(),
+            ],
             'gender'      => 'nullable|in:male,female,other',
         ]);
 
@@ -51,8 +51,11 @@ class CustomerKYC extends Controller
             }
 
             $row = DB::transaction(function () use ($validated, $clientUuid) {
+                // Insert with a temporary placeholder, then derive customer_id
+                // from the auto-increment id and update in the same transaction.
                 $customer = CustomerKYCModel::create([
                     'client_uuid' => $clientUuid,
+                    'customer_id' => 'PENDING',
                     'fname'       => $validated['fname'],
                     'lname'       => $validated['lname'],
                     'dob'         => $validated['dob'],
@@ -69,6 +72,7 @@ class CustomerKYC extends Controller
         } catch (QueryException $e) {
             // Race condition: another request inserted the same client_uuid
             // between our SELECT and INSERT (unique constraint violation).
+            // Requires a UNIQUE index on client_uuid — see migration note below.
             $existing = CustomerKYCModel::where('client_uuid', $clientUuid)->first();
 
             if ($existing) {
@@ -97,7 +101,7 @@ class CustomerKYC extends Controller
             ], $status);
         }
 
-        return redirect()->route('kyc.index')->with(
+        return redirect()->back()->with(
             'success',
             $created
                 ? 'Customer KYC record saved successfully.'

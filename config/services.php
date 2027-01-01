@@ -13,10 +13,6 @@ return [
     | a conventional file to locate the various service credentials.
     |
     */
-    'kyc' => [
-        'url'   => env('KYC_API_URL', 'http://localhost'),
-        'token' => env('KYC_API_TOKEN'),
-    ],
 
     'postmark' => [
         'key' => env('POSTMARK_API_KEY'),

@@ -5,7 +5,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#2563eb">
-    {{-- Fresh CSRF token for JSON fetch calls --}}
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>Customer KYC — PWA</title>
     <link rel="manifest" href="manifest.json">
@@ -42,7 +41,6 @@
         header h1 { font-size: 1.75rem; margin: 0 0 0.25rem; }
         header p { color: var(--muted); margin: 0; }
 
-        /* Connection status pill */
         .conn-pill {
             display: inline-flex;
             align-items: center;
@@ -179,7 +177,6 @@
         .kyc-table tbody tr:nth-child(even) { background: #f8fafc; }
         .kyc-table .empty { text-align: center; color: var(--muted); padding: 1.5rem; }
 
-        /* Pending table header variant */
         .kyc-table.pending thead th { background: var(--warning); }
 
         .badge {
@@ -217,9 +214,10 @@
         }
         .tag.waiting { background: #fef3c7; color: #92400e; }
         .tag.syncing { background: #dbeafe; color: #1e40af; }
+
+        .hint { font-size: 0.75rem; color: var(--muted); margin-top: 0.25rem; }
     </style>
 </head>
-
 
 <body>
     <div class="container">
@@ -235,14 +233,9 @@
         <form id="kycForm" action="{{ route('kyc.store') }}" method="post" novalidate>
             @csrf
 
-            <!-- Personal Information -->
             <fieldset>
                 <legend>Personal Information</legend>
                 <div class="grid two-col">
-                    <div class="field full">
-                        <label for="customer_id">Customer ID <span class="req">*</span></label>
-                        <input type="text" name="customer_id" id="customer_id" value="{{ $nextCustomerId }}" placeholder="e.g. CUST-0001" required>
-                    </div>
                     <div class="field">
                         <label for="fname">First Name <span class="req">*</span></label>
                         <input type="text" name="fname" id="fname" placeholder="John" required
@@ -255,7 +248,9 @@
                     </div>
                     <div class="field">
                         <label for="dob">Date of Birth <span class="req">*</span></label>
-                        <input type="date" name="dob" id="dob" required max="2010-12-31">
+                        <input type="date" name="dob" id="dob" required
+                            max="{{ now()->subYears(15)->toDateString() }}">
+                        <span class="hint">Must be at least 15 years old.</span>
                     </div>
                     <div class="field">
                         <label for="gender">Gender</label>
@@ -301,8 +296,8 @@
         <table class="kyc-table pending" id="pendingTable">
             <thead>
                 <tr>
-                    <th>Customer ID</th>
                     <th>Name</th>
+                    <th>DOB</th>
                     <th>Saved At</th>
                     <th>Status</th>
                     <th></th>
@@ -348,8 +343,6 @@
     </div>
 
     <script>
-        const KYC_API_URL   = "{{ config('services.kyc.url') }}/api/kyc";
-const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
     /* ============================================================
        UUID Helper (RFC 4122 v4, strict fallback)
        ============================================================ */
@@ -361,6 +354,7 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
         if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
             crypto.getRandomValues(bytes);
         } else {
+            // Last-resort fallback; not cryptographically secure.
             for (let i = 0; i < 16; i++) bytes[i] = Math.random() * 256 | 0;
         }
         bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
@@ -370,7 +364,7 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
     }
 
     /* ============================================================
-       CSRF Helper — always reads the freshest token available
+       CSRF Helper — reads the freshest token available
        ============================================================ */
     function getCsrf() {
         const meta  = document.querySelector('meta[name="csrf-token"]')?.content;
@@ -383,25 +377,28 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
        ============================================================ */
     const DB_NAME = 'kyc-offline';
     const STORE   = 'pending-kyc';
-    const DB_VERSION = 4; // keyPath = uuid
+    const DB_VERSION = 4;
 
     function openDB() {
         return new Promise((resolve, reject) => {
             const req = indexedDB.open(DB_NAME, DB_VERSION);
             req.onupgradeneeded = (e) => {
                 const db = e.target.result;
+                const tx = e.target.transaction;
+
                 if (!db.objectStoreNames.contains(STORE)) {
                     const store = db.createObjectStore(STORE, { keyPath: 'uuid' });
                     store.createIndex('synced', 'synced', { unique: false });
-                } else {
-                    // Migration: recreate store with uuid keyPath if upgrading
-                    // from the old localId-based store.
-                    const oldStore = e.target.transaction.objectStore(STORE);
-                    const usesLocalId = oldStore.keyPath === 'localId';
-                    if (usesLocalId) {
-                        const getAllReq = oldStore.getAll();
-                        getAllReq.onsuccess = () => {
-                            const records = getAllReq.result;
+                    return;
+                }
+
+                // Migrate from old localId-keyed store if needed.
+                const oldStore = tx.objectStore(STORE);
+                if (oldStore.keyPath === 'localId') {
+                    const getAllReq = oldStore.getAll();
+                    getAllReq.onsuccess = () => {
+                        const records = getAllReq.result;
+                        try {
                             db.deleteObjectStore(STORE);
                             const newStore = db.createObjectStore(STORE, { keyPath: 'uuid' });
                             newStore.createIndex('synced', 'synced', { unique: false });
@@ -409,8 +406,13 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
                                 const { localId, ...rest } = r;
                                 newStore.add({ ...rest, uuid: generateUUID() });
                             });
-                        };
-                    }
+                        } catch (err) {
+                            console.error('Migration failed:', err);
+                        }
+                    };
+                    getAllReq.onerror = () => {
+                        console.error('Migration read failed:', getAllReq.error);
+                    };
                 }
             };
             req.onsuccess = () => resolve(req.result);
@@ -423,17 +425,17 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
         const uuid = generateUUID();
         return new Promise((resolve, reject) => {
             const tx = db.transaction(STORE, 'readwrite');
-            const req = tx.objectStore(STORE).add({
+            tx.objectStore(STORE).add({
                 ...record,
                 uuid,
                 synced: false,
                 status: 'waiting',
                 createdAt: new Date().toISOString()
             });
-            req.onsuccess = () => resolve({ ...record, uuid });
-            req.onerror   = () => reject(req.error);
+            // Resolve only after the transaction commits.
             tx.oncomplete = () => resolve({ ...record, uuid });
             tx.onerror    = () => reject(tx.error);
+            tx.onabort    = () => reject(tx.error);
         });
     }
 
@@ -461,7 +463,6 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
                 }
             };
             req.onerror = () => reject(req.error);
-            // Resolve only after the transaction has actually committed.
             tx.oncomplete = () => resolve();
             tx.onerror    = () => reject(tx.error);
             tx.onabort    = () => reject(tx.error);
@@ -475,6 +476,29 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
             tx.objectStore(STORE).delete(uuid);
             tx.oncomplete = () => resolve();
             tx.onerror    = () => reject(tx.error);
+        });
+    }
+
+    // Remove all records marked synced:true so the store doesn't grow forever.
+    async function purgeSynced() {
+        const db = await openDB();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE, 'readwrite');
+            const store = tx.objectStore(STORE);
+            const req = store.openCursor();
+            req.onsuccess = () => {
+                const cursor = req.result;
+                if (cursor) {
+                    if (cursor.value.synced === true) {
+                        cursor.delete();
+                    }
+                    cursor.continue();
+                }
+            };
+            req.onerror = () => reject(req.error);
+            tx.oncomplete = () => resolve();
+            tx.onerror    = () => reject(tx.error);
+            tx.onabort    = () => reject(tx.error);
         });
     }
 
@@ -517,15 +541,15 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
     form.addEventListener("submit", async (e) => {
         e.preventDefault();
 
-        if (!form.checkValidity()) {
-            form.reportValidity();
+        if (!form.reportValidity()) {
             showStatus("Please fill in all required fields correctly.", "error");
             return;
         }
 
         const data = Object.fromEntries(new FormData(form).entries());
-        // Remove the CSRF token from stored payload
         delete data._token;
+        // Defensive: never send a customer_id from the client.
+        delete data.customer_id;
 
         try {
             await addPending(data);
@@ -537,7 +561,7 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
                 navigator.onLine ? "success" : "info"
             );
             await renderPendingTable();
-            syncPending();   // fire and forget
+            syncPending();
         } catch (err) {
             console.error(err);
             showStatus("Failed to save locally: " + err.message, "error");
@@ -545,9 +569,11 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
     });
 
     /* ============================================================
-       Sync Engine
+       Sync Engine — cross-tab locked, backoff on failures
        ============================================================ */
     let syncing = false;
+    let backoffMs = 0;             // 0 means no backoff
+    const MAX_BACKOFF = 5 * 60_000; // 5 minutes
 
     async function syncPending() {
         if (syncing) return;
@@ -555,141 +581,191 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
             showStatus("Still offline — will retry when connected.", "info");
             return;
         }
+        if (backoffMs > 0) {
+            // Within backoff window; skip this cycle.
+            return;
+        }
 
-        syncing = true;
-        syncNowBtn.disabled = true;
-        syncNowBtn.textContent = "Syncing…";
+        const runSync = async () => {
+            syncing = true;
+            syncNowBtn.disabled = true;
+            syncNowBtn.textContent = "Syncing…";
 
-        let syncedCount = 0;
-        let failedCount = 0;
-        let retryableCount = 0;
+            let syncedCount = 0;
+            let failedCount = 0;
+            let retryableCount = 0;
 
-        try {
-            const pending = await getPending();
+            try {
+                const pending = await getPending();
 
-            for (const record of pending) {
-                await updateRecord(record.uuid, { status: 'syncing' });
+                for (const record of pending) {
+                    await updateRecord(record.uuid, { status: 'syncing' });
+                    await renderPendingTable();
+
+                    try {
+                        const { uuid, synced, status, createdAt, ...payload } = record;
+
+                        const res = await fetch(form.action, {
+                            method: "POST",
+                            headers: {
+                                "Content-Type": "application/json",
+                                "Accept": "application/json",
+                                "X-Requested-With": "XMLHttpRequest",
+                                "X-CSRF-TOKEN": getCsrf(),
+                            },
+                            body: JSON.stringify({ ...payload, uuid }),
+                            // CRITICAL: send the session cookie so Laravel's
+                            // CSRF check succeeds. "omit" causes silent 419s.
+                            credentials: "same-origin",
+                        });
+
+                        if (res.ok) {
+                            // Mark synced; purgeSynced() cleans these up at end of cycle.
+                            await updateRecord(uuid, { synced: true });
+                            syncedCount++;
+                        } else if (res.status === 419 || res.status === 401) {
+                            // CSRF/session expired — retryable, not a permanent failure.
+                            console.warn("CSRF/session expired (", res.status, "); will retry.");
+                            await updateRecord(uuid, { status: 'waiting' });
+                            retryableCount++;
+                        } else if (res.status >= 400 && res.status < 500) {
+                            // Validation failure — remove from queue.
+                            const body = await res.json().catch(() => ({}));
+                            console.warn("Server rejected (4xx):", res.status, body);
+                            await deletePending(uuid);
+                            failedCount++;
+                        } else {
+                            // 5xx — temporary. Revert to waiting and retry later.
+                            await updateRecord(uuid, { status: 'waiting' });
+                            retryableCount++;
+                        }
+                    } catch (err) {
+                        // Network error — stop this cycle, retry with backoff.
+                        console.warn("Network error during sync:", err);
+                        await updateRecord(record.uuid, { status: 'waiting' });
+                        retryableCount++;
+                        break;
+                    }
+                }
+            } finally {
+                // Purge any records that were marked synced during this cycle.
+                try { await purgeSynced(); } catch (e) { console.warn('purge failed', e); }
+
+                syncing = false;
+                syncNowBtn.disabled = false;
+                syncNowBtn.textContent = "Sync Now";
                 await renderPendingTable();
 
-                try {
-                    const { uuid, synced, status, createdAt, ...payload } = record;
+                if (retryableCount > 0 || (syncedCount === 0 && failedCount === 0 && navigator.onLine === false)) {
+                    // Exponential backoff with jitter (capped).
+                    backoffMs = Math.min(
+                        MAX_BACKOFF,
+                        (backoffMs || 5000) * 2 + Math.floor(Math.random() * 2000)
+                    );
+                } else {
+                    backoffMs = 0;
+                }
 
-                    const res = await fetch(form.action, {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json",
-                            "Accept": "application/json",
-                            "X-Requested-With": "XMLHttpRequest",
-                            "X-CSRF-TOKEN": getCsrf(),
-                        },
-                        body: JSON.stringify({ ...payload, uuid }),
-                        credentials: "omit",
-                    });
-
-                    if (res.ok) {
-                        await updateRecord(uuid, { synced: true });
-                        syncedCount++;
-                    } else if (res.status === 419 || res.status === 401) {
-                        // CSRF / session expired — NOT a permanent failure.
-                        // Keep the record and retry on the next sync cycle.
-                        console.warn("CSRF/session expired (", res.status, "); will retry.");
-                        await updateRecord(uuid, { status: 'waiting' });
-                        retryableCount++;
-                    } else if (res.status >= 400 && res.status < 500) {
-                        // True validation failure — remove from queue.
-                        const body = await res.json().catch(() => ({}));
-                        console.warn("Server rejected (4xx):", res.status, body);
-                        await deletePending(uuid);
-                        failedCount++;
-                    } else {
-                        // 5xx — temporary. Revert to waiting and retry later.
-                        await updateRecord(uuid, { status: 'waiting' });
-                        retryableCount++;
+                if (syncedCount > 0) {
+                    showStatus(
+                        `Synced ${syncedCount} record${syncedCount > 1 ? 's' : ''}.` +
+                        (failedCount ? ` ${failedCount} rejected.` : '') +
+                        (retryableCount ? ` ${retryableCount} will retry.` : ''),
+                        failedCount ? "info" : "success"
+                    );
+                    const stillPending = await getPending();
+                    if (stillPending.length === 0) {
+                        setTimeout(() => window.location.reload(), 1500);
                     }
-                } catch (err) {
-                    // Network error — stop this cycle, retry on next online event.
-                    console.warn("Network error during sync:", err);
-                    await updateRecord(record.uuid, { status: 'waiting' });
-                    retryableCount++;
-                    break;
+                } else if (retryableCount > 0) {
+                    showStatus(
+                        "Could not sync right now (server/session issue). Will retry automatically.",
+                        "info"
+                    );
                 }
             }
-        } finally {
-            syncing = false;
-            syncNowBtn.disabled = false;
-            syncNowBtn.textContent = "Sync Now";
-            await renderPendingTable();
+        };
 
-            if (syncedCount > 0) {
-                showStatus(
-                    `Synced ${syncedCount} record${syncedCount > 1 ? 's' : ''}.` +
-                    (failedCount ? ` ${failedCount} rejected.` : '') +
-                    (retryableCount ? ` ${retryableCount} will retry.` : ''),
-                    failedCount ? "info" : "success"
-                );
-                // Only reload when nothing is left pending — otherwise the
-                // remaining records would be re-synced on the next page load
-                // anyway, but reloading mid-queue is churn we can avoid.
-                const stillPending = await getPending();
-                if (stillPending.length === 0) {
-                    setTimeout(() => window.location.reload(), 1200);
-                }
-            } else if (retryableCount > 0) {
-                showStatus(
-                    "Could not sync right now (server/session issue). Will retry automatically.",
-                    "info"
-                );
+        // Cross-tab lock: only one tab syncs at a time.
+        if (navigator.locks && navigator.locks.request) {
+            try {
+                await navigator.locks.request('kyc-sync', { ifAvailable: true }, async (lock) => {
+                    if (!lock) return; // another tab is syncing
+                    await runSync();
+                });
+            } catch (err) {
+                console.warn('Lock failed, running unlocked:', err);
+                await runSync();
             }
+        } else {
+            await runSync();
         }
     }
 
     /* ============================================================
        Pending Table Rendering
        ============================================================ */
+    let renderQueued = false;
+
     async function renderPendingTable() {
-        const pending = await getPending();
-        pendingBadge.textContent = pending.length;
-        pendingBadge.classList.toggle("zero", pending.length === 0);
+        if (renderQueued) return;
+        renderQueued = true;
+        try {
+            const pending = await getPending();
+            pendingBadge.textContent = pending.length;
+            pendingBadge.classList.toggle("zero", pending.length === 0);
 
-        if (pending.length === 0) {
-            pendingBody.innerHTML =
-                `<tr><td colspan="5" class="empty">All records synced ✓</td></tr>`;
-            return;
+            if (pending.length === 0) {
+                pendingBody.innerHTML =
+                    `<tr><td colspan="5" class="empty">All records synced ✓</td></tr>`;
+                return;
+            }
+
+            pendingBody.innerHTML = pending.map(r => {
+                const statusTag = r.status === 'syncing'
+                    ? `<span class="tag syncing">Syncing…</span>`
+                    : `<span class="tag waiting">Waiting</span>`;
+
+                return `
+                    <tr>
+                        <td>${escapeHtml(r.fname)} ${escapeHtml(r.lname)}</td>
+                        <td>${escapeHtml(r.dob)}</td>
+                        <td>${new Date(r.createdAt).toLocaleString()}</td>
+                        <td>${statusTag}</td>
+                        <td>
+                            <button type="button" class="btn-secondary btn-small"
+                                    data-remove-uuid="${escapeHtml(r.uuid)}">Remove</button>
+                        </td>
+                    </tr>
+                `;
+            }).join("");
+        } finally {
+            // Allow next render on the next tick.
+            setTimeout(() => { renderQueued = false; }, 0);
         }
-
-        pendingBody.innerHTML = pending.map(r => {
-            const statusTag = r.status === 'syncing'
-                ? `<span class="tag syncing">Syncing…</span>`
-                : `<span class="tag waiting">Waiting</span>`;
-
-            return `
-                <tr>
-                    <td>${escapeHtml(r.customer_id)}</td>
-                    <td>${escapeHtml(r.fname)} ${escapeHtml(r.lname)}</td>
-                    <td>${new Date(r.createdAt).toLocaleString()}</td>
-                    <td>${statusTag}</td>
-                    <td>
-                        <button type="button" class="btn-secondary btn-small"
-                                onclick="removePending('${escapeHtml(r.uuid)}')">Remove</button>
-                    </td>
-                </tr>
-            `;
-        }).join("");
     }
 
-    window.removePending = async function (uuid) {
+    // Delegated click handler for Remove buttons (no inline onclick).
+    pendingBody.addEventListener('click', async (e) => {
+        const btn = e.target.closest('[data-remove-uuid]');
+        if (!btn) return;
+        const uuid = btn.getAttribute('data-remove-uuid');
         if (!confirm("Remove this unsynced record? It will not be sent to the server.")) return;
         await deletePending(uuid);
         await renderPendingTable();
-    };
+    });
 
     /* ============================================================
        Event Wiring
        ============================================================ */
-    syncNowBtn.addEventListener("click", () => syncPending());
+    syncNowBtn.addEventListener("click", () => {
+        backoffMs = 0; // manual sync bypasses backoff
+        syncPending();
+    });
 
     window.addEventListener("online", () => {
         updateConnectionUI();
+        backoffMs = 0;
         showStatus("Back online — syncing pending records…", "info");
         syncPending();
     });
@@ -699,7 +775,7 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
         showStatus("You're offline. Changes will be saved locally.", "info");
     });
 
-    // Periodic retry every 30 seconds (safety net)
+    // Periodic retry every 30 seconds (safety net).
     setInterval(() => {
         if (navigator.onLine) syncPending();
     }, 30000);
@@ -707,6 +783,9 @@ const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
     // Boot
     (async function init() {
         updateConnectionUI();
+        if (!navigator.onLine) {
+            showStatus("You're offline. Changes will be saved locally.", "info");
+        }
         await renderPendingTable();
         if (navigator.onLine) syncPending();
     })();
