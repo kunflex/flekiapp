@@ -225,6 +225,7 @@
     </style>
 </head>
 
+
 <body>
     <div class="container">
         <header>
@@ -245,8 +246,7 @@
                 <div class="grid two-col">
                     <div class="field full">
                         <label for="customer_id">Customer ID <span class="req">*</span></label>
-                        <input type="text" name="customer_id" id="customer_id"
-                               placeholder="e.g. CUST-0001" required>
+                        <input type="text" name="customer_id" id="customer_id" value="{{ $nextCustomerId }}" placeholder="e.g. CUST-0001" required>
                     </div>
                     <div class="field">
                         <label for="fname">First Name <span class="req">*</span></label>
