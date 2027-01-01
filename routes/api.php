@@ -4,4 +4,4 @@ use App\Http\Controllers\CustomerKYC;
 use Illuminate\Support\Facades\Route;
 
 
-Route::post('/', [App\Http\Controllers\CustomerKYC::class, 'store'])->name('kyc.store');
+Route::post('/', [CustomerKYC::class, 'store'])->name('kyc.store');

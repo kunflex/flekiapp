@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\CustomerKYC;
 use Illuminate\Support\Facades\Route;
 
 // Route::get('/', function () {
@@ -7,7 +8,7 @@ use Illuminate\Support\Facades\Route;
 //     return view('welcome');
 // });
 
-Route::get('/', [App\Http\Controllers\CustomerKYC::class, 'index'])->name('kyc.index');
-Route::get('/{id}', [App\Http\Controllers\CustomerKYC::class, 'show'])->name('kyc.show');
+Route::get('/', [CustomerKYC::class, 'index'])->name('kyc.index');
+Route::get('/{id}', [CustomerKYC::class, 'show'])->name('kyc.show');
 
 require __DIR__.'/api.php';
