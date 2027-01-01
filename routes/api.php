@@ -3,4 +3,4 @@
 use App\Http\Controllers\CustomerKYC;
 use Illuminate\Support\Facades\Route;
 
-Route::middleware('kyc.token')->post('/kyc', [CustomerKYC::class, 'store']);
+Route::middleware('kyc.token')->post('/', [CustomerKYC::class, 'store']);
