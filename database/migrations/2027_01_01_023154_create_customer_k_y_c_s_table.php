@@ -6,15 +6,12 @@ use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
-    /**
-     * Run the migrations.
-     */
     public function up(): void
     {
         Schema::create('customer_k_y_c_s', function (Blueprint $table) {
             $table->id();
             $table->uuid('client_uuid')->unique();
-            $table->string('customer_id');
+            $table->string('customer_id')->nullable();   // <-- was NOT NULL
             $table->string('fname');
             $table->string('lname');
             $table->date('dob');
@@ -23,9 +20,6 @@ return new class extends Migration
         });
     }
 
-    /**
-     * Reverse the migrations.
-     */
     public function down(): void
     {
         Schema::dropIfExists('customer_k_y_c_s');

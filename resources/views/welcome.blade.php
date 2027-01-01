@@ -5,6 +5,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#2563eb">
+    {{-- Fresh CSRF token for JSON fetch calls --}}
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>Customer KYC — PWA</title>
     <link rel="manifest" href="manifest.json">
 
@@ -215,13 +217,6 @@
         }
         .tag.waiting { background: #fef3c7; color: #92400e; }
         .tag.syncing { background: #dbeafe; color: #1e40af; }
-
-        /* UUID display */
-        .uuid {
-            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-            font-size: 0.75rem;
-            color: var(--muted);
-        }
     </style>
 </head>
 
@@ -354,18 +349,31 @@
 
     <script>
     /* ============================================================
-       UUID Helper (RFC 4122 v4, with fallback)
+       UUID Helper (RFC 4122 v4, strict fallback)
        ============================================================ */
     function generateUUID() {
         if (typeof crypto !== 'undefined' && crypto.randomUUID) {
             return crypto.randomUUID();
         }
-        // Fallback for older browsers
-        return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
-            const r = Math.random() * 16 | 0;
-            const v = c === 'x' ? r : (r & 0x3 | 0x8);
-            return v.toString(16);
-        });
+        const bytes = new Uint8Array(16);
+        if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+            crypto.getRandomValues(bytes);
+        } else {
+            for (let i = 0; i < 16; i++) bytes[i] = Math.random() * 256 | 0;
+        }
+        bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+        bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+        const hex = [...bytes].map(b => b.toString(16).padStart(2, '0'));
+        return `${hex.slice(0,4).join('')}-${hex.slice(4,6).join('')}-${hex.slice(6,8).join('')}-${hex.slice(8,10).join('')}-${hex.slice(10,16).join('')}`;
+    }
+
+    /* ============================================================
+       CSRF Helper — always reads the freshest token available
+       ============================================================ */
+    function getCsrf() {
+        const meta  = document.querySelector('meta[name="csrf-token"]')?.content;
+        const input = document.querySelector('input[name="_token"]')?.value;
+        return meta || input || '';
     }
 
     /* ============================================================
@@ -373,7 +381,7 @@
        ============================================================ */
     const DB_NAME = 'kyc-offline';
     const STORE   = 'pending-kyc';
-    const DB_VERSION = 2; // bumped: keyPath changed from localId -> uuid
+    const DB_VERSION = 4; // keyPath = uuid
 
     function openDB() {
         return new Promise((resolve, reject) => {
@@ -381,9 +389,7 @@
             req.onupgradeneeded = (e) => {
                 const db = e.target.result;
                 if (!db.objectStoreNames.contains(STORE)) {
-                    const store = db.createObjectStore(STORE, {
-                        keyPath: 'uuid'
-                    });
+                    const store = db.createObjectStore(STORE, { keyPath: 'uuid' });
                     store.createIndex('synced', 'synced', { unique: false });
                 } else {
                     // Migration: recreate store with uuid keyPath if upgrading
@@ -391,14 +397,11 @@
                     const oldStore = e.target.transaction.objectStore(STORE);
                     const usesLocalId = oldStore.keyPath === 'localId';
                     if (usesLocalId) {
-                        // Read all records, assign UUIDs, and re-insert.
                         const getAllReq = oldStore.getAll();
                         getAllReq.onsuccess = () => {
                             const records = getAllReq.result;
                             db.deleteObjectStore(STORE);
-                            const newStore = db.createObjectStore(STORE, {
-                                keyPath: 'uuid'
-                            });
+                            const newStore = db.createObjectStore(STORE, { keyPath: 'uuid' });
                             newStore.createIndex('synced', 'synced', { unique: false });
                             records.forEach(r => {
                                 const { localId, ...rest } = r;
@@ -427,6 +430,8 @@
             });
             req.onsuccess = () => resolve({ ...record, uuid });
             req.onerror   = () => reject(req.error);
+            tx.oncomplete = () => resolve({ ...record, uuid });
+            tx.onerror    = () => reject(tx.error);
         });
     }
 
@@ -452,9 +457,12 @@
                     Object.assign(rec, patch);
                     store.put(rec);
                 }
-                resolve();
             };
             req.onerror = () => reject(req.error);
+            // Resolve only after the transaction has actually committed.
+            tx.oncomplete = () => resolve();
+            tx.onerror    = () => reject(tx.error);
+            tx.onabort    = () => reject(tx.error);
         });
     }
 
@@ -471,14 +479,13 @@
     /* ============================================================
        DOM References & Helpers
        ============================================================ */
-    const form        = document.getElementById("kycForm");
-    const statusEl    = document.getElementById("status");
-    const CSRF        = document.querySelector('input[name="_token"]')?.value;
-    const pendingBody = document.querySelector("#pendingTable tbody");
+    const form         = document.getElementById("kycForm");
+    const statusEl     = document.getElementById("status");
+    const pendingBody  = document.querySelector("#pendingTable tbody");
     const pendingBadge = document.getElementById("pendingCount");
-    const connPill    = document.getElementById("connPill");
-    const connText    = document.getElementById("connText");
-    const syncNowBtn  = document.getElementById("syncNowBtn");
+    const connPill     = document.getElementById("connPill");
+    const connText     = document.getElementById("connText");
+    const syncNowBtn   = document.getElementById("syncNowBtn");
 
     function showStatus(msg, type = "success") {
         statusEl.textContent = msg;
@@ -553,6 +560,7 @@
 
         let syncedCount = 0;
         let failedCount = 0;
+        let retryableCount = 0;
 
         try {
             const pending = await getPending();
@@ -564,34 +572,43 @@
                 try {
                     const { uuid, synced, status, createdAt, ...payload } = record;
 
-                    // Include UUID so the server can deduplicate / store it
                     const res = await fetch(form.action, {
                         method: "POST",
                         headers: {
                             "Content-Type": "application/json",
                             "Accept": "application/json",
-                            "X-CSRF-TOKEN": CSRF,
+                            "X-Requested-With": "XMLHttpRequest",
+                            "X-CSRF-TOKEN": getCsrf(),
                         },
                         body: JSON.stringify({ ...payload, uuid }),
+                        credentials: "same-origin",
                     });
 
                     if (res.ok) {
                         await updateRecord(uuid, { synced: true });
                         syncedCount++;
+                    } else if (res.status === 419 || res.status === 401) {
+                        // CSRF / session expired — NOT a permanent failure.
+                        // Keep the record and retry on the next sync cycle.
+                        console.warn("CSRF/session expired (", res.status, "); will retry.");
+                        await updateRecord(uuid, { status: 'waiting' });
+                        retryableCount++;
                     } else if (res.status >= 400 && res.status < 500) {
-                        // Permanent failure — validation error. Remove from queue.
+                        // True validation failure — remove from queue.
                         const body = await res.json().catch(() => ({}));
-                        console.warn("Server rejected:", body);
+                        console.warn("Server rejected (4xx):", res.status, body);
                         await deletePending(uuid);
                         failedCount++;
                     } else {
                         // 5xx — temporary. Revert to waiting and retry later.
                         await updateRecord(uuid, { status: 'waiting' });
+                        retryableCount++;
                     }
                 } catch (err) {
-                    // Network error — stop the loop, retry on next online event.
+                    // Network error — stop this cycle, retry on next online event.
                     console.warn("Network error during sync:", err);
                     await updateRecord(record.uuid, { status: 'waiting' });
+                    retryableCount++;
                     break;
                 }
             }
@@ -604,11 +621,22 @@
             if (syncedCount > 0) {
                 showStatus(
                     `Synced ${syncedCount} record${syncedCount > 1 ? 's' : ''}.` +
-                    (failedCount ? ` ${failedCount} rejected.` : ''),
+                    (failedCount ? ` ${failedCount} rejected.` : '') +
+                    (retryableCount ? ` ${retryableCount} will retry.` : ''),
                     failedCount ? "info" : "success"
                 );
-                // Refresh the page to show newly-synced records in server table
-                setTimeout(() => window.location.reload(), 1200);
+                // Only reload when nothing is left pending — otherwise the
+                // remaining records would be re-synced on the next page load
+                // anyway, but reloading mid-queue is churn we can avoid.
+                const stillPending = await getPending();
+                if (stillPending.length === 0) {
+                    setTimeout(() => window.location.reload(), 1200);
+                }
+            } else if (retryableCount > 0) {
+                showStatus(
+                    "Could not sync right now (server/session issue). Will retry automatically.",
+                    "info"
+                );
             }
         }
     }
