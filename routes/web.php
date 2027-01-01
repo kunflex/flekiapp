@@ -1,6 +1,6 @@
 <?php
 
-use App\Models\CustomerKYC;
+use App\Http\Controllers\CustomerKYC;
 use Illuminate\Support\Facades\Route;
 
 // Route::get('/', function () {
