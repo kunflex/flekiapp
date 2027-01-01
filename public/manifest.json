@@ -1,0 +1,23 @@
+{
+    "name": "Felkiapp",
+    "short_name": "Felkiapp",
+    "background_color": "#ffffff",
+    "display": "standalone",
+    "description": "Felkiapp Official Web Application",
+    "theme_color": "#ffffff",
+    "start_url": "/",
+    "icons": [
+        {
+            "src": "/images/logo-light.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "any"
+        },
+        {
+            "src": "/images/logo-light.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "any"
+        }
+    ]
+}

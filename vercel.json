@@ -20,10 +20,6 @@
       "dest": "/public/manifest.json"
     },
     {
-      "src": "/offline.html",
-      "dest": "/public/offline.html"
-    },
-    {
       "src": "/(css|js|images|fonts|build)/(.*)",
       "dest": "/public/$1/$2"
     },
