@@ -348,6 +348,8 @@
     </div>
 
     <script>
+        const KYC_API_URL   = "{{ config('services.kyc.url') }}/api/kyc";
+const KYC_API_TOKEN = "{{ config('services.kyc.token') }}";
     /* ============================================================
        UUID Helper (RFC 4122 v4, strict fallback)
        ============================================================ */
@@ -581,7 +583,7 @@
                             "X-CSRF-TOKEN": getCsrf(),
                         },
                         body: JSON.stringify({ ...payload, uuid }),
-                        credentials: "same-origin",
+                        credentials: "omit",
                     });
 
                     if (res.ok) {
