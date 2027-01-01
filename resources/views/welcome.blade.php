@@ -616,7 +616,7 @@
                             body: JSON.stringify({ ...payload, uuid }),
                             // CRITICAL: send the session cookie so Laravel's
                             // CSRF check succeeds. "omit" causes silent 419s.
-                            credentials: "omit",
+                            credentials: "include",
                         });
 
                         if (res.ok) {
