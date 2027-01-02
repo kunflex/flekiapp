@@ -214,6 +214,7 @@
         }
         .tag.waiting { background: #fef3c7; color: #92400e; }
         .tag.syncing { background: #dbeafe; color: #1e40af; }
+        .tag.invalid { background: #fee2e2; color: #991b1b; }
 
         .hint { font-size: 0.75rem; color: var(--muted); margin-top: 0.25rem; }
     </style>
@@ -344,6 +345,11 @@
 
     <script>
     /* ============================================================
+       Sync endpoint (route: kyc.store)
+       ============================================================ */
+    const SYNC_URL = @json(route('kyc.store'));
+
+    /* ============================================================
        UUID Helper (RFC 4122 v4, strict fallback)
        ============================================================ */
     function generateUUID() {
@@ -376,7 +382,7 @@
        ============================================================ */
     const DB_NAME = 'kyc-offline';
     const STORE   = 'pending-kyc';
-    const DB_VERSION = 5; // bumped to drop the broken migration path
+    const DB_VERSION = 5;
 
     function openDB() {
         return new Promise((resolve, reject) => {
@@ -387,7 +393,6 @@
                     const store = db.createObjectStore(STORE, { keyPath: 'uuid' });
                     store.createIndex('synced', 'synced', { unique: false });
                 } else {
-                    // If an old store exists with a different keyPath, recreate it.
                     const tx = e.target.transaction;
                     const oldStore = tx.objectStore(STORE);
                     if (oldStore.keyPath !== 'uuid') {
@@ -548,11 +553,11 @@
     });
 
     /* ============================================================
-       Sync Engine — fixed
+       Sync Engine
        - backoff tracked by timestamp (expires automatically)
        - syncing flag always released via try/finally
-       - CSRF token refreshed on 419
-       - stops cycle on session expiry instead of hammering
+       - CSRF token refreshed on 419/401
+       - 422 (validation) keeps the record but marks it invalid
        ============================================================ */
     let syncing = false;
     let backoffMs = 0;
@@ -626,9 +631,9 @@
                     await renderPendingTable();
 
                     try {
-                        const { uuid, synced, status, createdAt, ...payload } = record;
+                        const { uuid, synced, status, createdAt, lastError, ...payload } = record;
 
-                        const res = await fetch(form.action, {
+                        const res = await fetch(SYNC_URL, {
                             method: "POST",
                             headers: {
                                 "Content-Type": "application/json",
@@ -650,6 +655,18 @@
                             retryableCount++;
                             await refreshCsrfToken();
                             break; // stop this cycle; retry after backoff
+                        } else if (res.status === 422) {
+                            // Validation failure — keep the record but mark it invalid.
+                            const body = await res.json().catch(() => ({}));
+                            const errors = body.errors
+                                ? Object.values(body.errors).flat().join(' ')
+                                : (body.message || 'Validation failed');
+                            console.warn("Validation failed (422):", body);
+                            await updateRecord(uuid, {
+                                status: 'invalid',
+                                lastError: errors,
+                            });
+                            failedCount++;
                         } else if (res.status >= 400 && res.status < 500) {
                             const body = await res.json().catch(() => ({}));
                             console.warn("Server rejected (4xx):", res.status, body);
@@ -746,9 +763,15 @@
             }
 
             pendingBody.innerHTML = pending.map(r => {
-                const statusTag = r.status === 'syncing'
-                    ? `<span class="tag syncing">Syncing…</span>`
-                    : `<span class="tag waiting">Waiting</span>`;
+                let statusTag;
+                if (r.status === 'syncing') {
+                    statusTag = `<span class="tag syncing">Syncing…</span>`;
+                } else if (r.status === 'invalid') {
+                    const msg = r.lastError ? ` title="${escapeHtml(r.lastError)}"` : '';
+                    statusTag = `<span class="tag invalid"${msg}>Invalid</span>`;
+                } else {
+                    statusTag = `<span class="tag waiting">Waiting</span>`;
+                }
 
                 return `
                     <tr>
