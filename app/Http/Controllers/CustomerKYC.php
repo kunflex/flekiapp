@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use App\Models\CustomerKYC as CustomerKYCModel;
 
 class CustomerKYC extends Controller
@@ -21,12 +22,15 @@ class CustomerKYC extends Controller
         ]);
     }
 
+    public function show($id)
+    {
+        return response()->json(
+            CustomerKYCModel::findOrFail($id)
+        );
+    }
+
     public function store(Request $request)
     {
-        // uuid / client_uuid are validated as strings (not strict uuid) so a
-        // browser-generated fallback UUID never 422s.
-        // customer_id is intentionally NOT accepted — it is always generated
-        // server-side from the row's primary key.
         $validated = $request->validate([
             'uuid'        => 'nullable|string|max:36|required_without:client_uuid',
             'client_uuid' => 'nullable|string|max:36|required_without:uuid',
@@ -35,7 +39,7 @@ class CustomerKYC extends Controller
             'dob'         => [
                 'required',
                 'date',
-                'before:' . now()->subYears(15)->toDateString(),
+                'before_or_equal:' . now()->subYears(15)->toDateString(),
             ],
             'gender'      => 'nullable|in:male,female,other',
         ]);
@@ -51,11 +55,13 @@ class CustomerKYC extends Controller
             }
 
             $row = DB::transaction(function () use ($validated, $clientUuid) {
-                // Insert with a temporary placeholder, then derive customer_id
-                // from the auto-increment id and update in the same transaction.
+                // Insert with a NULL customer_id (column is nullable + unique),
+                // then derive customer_id from the auto-increment id and update
+                // in the same transaction. This avoids the "PENDING" race where
+                // two concurrent inserts collide on a unique constraint.
                 $customer = CustomerKYCModel::create([
                     'client_uuid' => $clientUuid,
-                    'customer_id' => 'PENDING',
+                    'customer_id' => null,
                     'fname'       => $validated['fname'],
                     'lname'       => $validated['lname'],
                     'dob'         => $validated['dob'],
@@ -72,12 +78,16 @@ class CustomerKYC extends Controller
         } catch (QueryException $e) {
             // Race condition: another request inserted the same client_uuid
             // between our SELECT and INSERT (unique constraint violation).
-            // Requires a UNIQUE index on client_uuid — see migration note below.
             $existing = CustomerKYCModel::where('client_uuid', $clientUuid)->first();
 
             if ($existing) {
                 return $this->successResponse($request, $existing, false);
             }
+
+            Log::error('KYC store QueryException', [
+                'uuid'  => $clientUuid,
+                'error' => $e->getMessage(),
+            ]);
 
             return response()->json([
                 'message' => 'Database error.',

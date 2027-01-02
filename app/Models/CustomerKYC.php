@@ -7,7 +7,8 @@ use Illuminate\Database\Eloquent\Model;
 class CustomerKYC extends Model
 {
     protected $table = 'customer_k_y_c_s';
-     protected $fillable = [
+
+    protected $fillable = [
         'client_uuid',
         'customer_id',
         'fname',
@@ -17,6 +18,6 @@ class CustomerKYC extends Model
     ];
 
     protected $casts = [
-        'dob' => 'date:Y-m-d',
+        'dob' => 'date',
     ];
 }

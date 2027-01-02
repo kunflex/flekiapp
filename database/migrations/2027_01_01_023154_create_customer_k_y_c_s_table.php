@@ -10,12 +10,12 @@ return new class extends Migration
     {
         Schema::create('customer_k_y_c_s', function (Blueprint $table) {
             $table->id();
-            $table->uuid('client_uuid')->unique();
-            $table->string('customer_id')->nullable();   // <-- was NOT NULL
-            $table->string('fname');
-            $table->string('lname');
+            $table->string('client_uuid', 36)->nullable()->unique();
+            $table->string('customer_id')->nullable()->unique();
+            $table->string('fname', 100);
+            $table->string('lname', 100);
             $table->date('dob');
-            $table->enum('gender', ['male', 'female', 'other'])->nullable();
+            $table->string('gender', 10)->nullable();
             $table->timestamps();
         });
     }

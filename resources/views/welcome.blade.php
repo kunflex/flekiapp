@@ -354,11 +354,10 @@
         if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
             crypto.getRandomValues(bytes);
         } else {
-            // Last-resort fallback; not cryptographically secure.
             for (let i = 0; i < 16; i++) bytes[i] = Math.random() * 256 | 0;
         }
-        bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
-        bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
         const hex = [...bytes].map(b => b.toString(16).padStart(2, '0'));
         return `${hex.slice(0,4).join('')}-${hex.slice(4,6).join('')}-${hex.slice(6,8).join('')}-${hex.slice(8,10).join('')}-${hex.slice(10,16).join('')}`;
     }
@@ -377,42 +376,25 @@
        ============================================================ */
     const DB_NAME = 'kyc-offline';
     const STORE   = 'pending-kyc';
-    const DB_VERSION = 4;
+    const DB_VERSION = 5; // bumped to drop the broken migration path
 
     function openDB() {
         return new Promise((resolve, reject) => {
             const req = indexedDB.open(DB_NAME, DB_VERSION);
             req.onupgradeneeded = (e) => {
                 const db = e.target.result;
-                const tx = e.target.transaction;
-
                 if (!db.objectStoreNames.contains(STORE)) {
                     const store = db.createObjectStore(STORE, { keyPath: 'uuid' });
                     store.createIndex('synced', 'synced', { unique: false });
-                    return;
-                }
-
-                // Migrate from old localId-keyed store if needed.
-                const oldStore = tx.objectStore(STORE);
-                if (oldStore.keyPath === 'localId') {
-                    const getAllReq = oldStore.getAll();
-                    getAllReq.onsuccess = () => {
-                        const records = getAllReq.result;
-                        try {
-                            db.deleteObjectStore(STORE);
-                            const newStore = db.createObjectStore(STORE, { keyPath: 'uuid' });
-                            newStore.createIndex('synced', 'synced', { unique: false });
-                            records.forEach(r => {
-                                const { localId, ...rest } = r;
-                                newStore.add({ ...rest, uuid: generateUUID() });
-                            });
-                        } catch (err) {
-                            console.error('Migration failed:', err);
-                        }
-                    };
-                    getAllReq.onerror = () => {
-                        console.error('Migration read failed:', getAllReq.error);
-                    };
+                } else {
+                    // If an old store exists with a different keyPath, recreate it.
+                    const tx = e.target.transaction;
+                    const oldStore = tx.objectStore(STORE);
+                    if (oldStore.keyPath !== 'uuid') {
+                        db.deleteObjectStore(STORE);
+                        const store = db.createObjectStore(STORE, { keyPath: 'uuid' });
+                        store.createIndex('synced', 'synced', { unique: false });
+                    }
                 }
             };
             req.onsuccess = () => resolve(req.result);
@@ -432,7 +414,6 @@
                 status: 'waiting',
                 createdAt: new Date().toISOString()
             });
-            // Resolve only after the transaction commits.
             tx.oncomplete = () => resolve({ ...record, uuid });
             tx.onerror    = () => reject(tx.error);
             tx.onabort    = () => reject(tx.error);
@@ -479,7 +460,6 @@
         });
     }
 
-    // Remove all records marked synced:true so the store doesn't grow forever.
     async function purgeSynced() {
         const db = await openDB();
         return new Promise((resolve, reject) => {
@@ -548,7 +528,6 @@
 
         const data = Object.fromEntries(new FormData(form).entries());
         delete data._token;
-        // Defensive: never send a customer_id from the client.
         delete data.customer_id;
 
         try {
@@ -569,11 +548,55 @@
     });
 
     /* ============================================================
-       Sync Engine — cross-tab locked, backoff on failures
+       Sync Engine — fixed
+       - backoff tracked by timestamp (expires automatically)
+       - syncing flag always released via try/finally
+       - CSRF token refreshed on 419
+       - stops cycle on session expiry instead of hammering
        ============================================================ */
     let syncing = false;
-    let backoffMs = 0;             // 0 means no backoff
-    const MAX_BACKOFF = 5 * 60_000; // 5 minutes
+    let backoffMs = 0;
+    let backoffUntil = 0;
+    const MAX_BACKOFF = 5 * 60_000;
+
+    function isBackedOff() {
+        return Date.now() < backoffUntil;
+    }
+
+    function scheduleBackoff() {
+        backoffMs = Math.min(
+            MAX_BACKOFF,
+            (backoffMs || 5000) * 2 + Math.floor(Math.random() * 2000)
+        );
+        backoffUntil = Date.now() + backoffMs;
+    }
+
+    function clearBackoff() {
+        backoffMs = 0;
+        backoffUntil = 0;
+    }
+
+    async function refreshCsrfToken() {
+        try {
+            const r = await fetch(window.location.href, {
+                credentials: 'same-origin',
+                cache: 'no-store',
+            });
+            if (!r.ok) return false;
+            const html = await r.text();
+            const m = html.match(/name="csrf-token"\s+content="([^"]+)"/);
+            if (m && m[1]) {
+                const meta = document.querySelector('meta[name="csrf-token"]');
+                if (meta) meta.content = m[1];
+                const input = document.querySelector('input[name="_token"]');
+                if (input) input.value = m[1];
+                return true;
+            }
+        } catch (e) {
+            console.warn('CSRF refresh failed:', e);
+        }
+        return false;
+    }
 
     async function syncPending() {
         if (syncing) return;
@@ -581,8 +604,8 @@
             showStatus("Still offline — will retry when connected.", "info");
             return;
         }
-        if (backoffMs > 0) {
-            // Within backoff window; skip this cycle.
+        if (isBackedOff()) {
+            console.debug("Backoff active until", new Date(backoffUntil).toLocaleTimeString());
             return;
         }
 
@@ -614,41 +637,39 @@
                                 "X-CSRF-TOKEN": getCsrf(),
                             },
                             body: JSON.stringify({ ...payload, uuid }),
-                            // CRITICAL: send the session cookie so Laravel's
-                            // CSRF check succeeds. "omit" causes silent 419s.
                             credentials: "same-origin",
+                            cache: "no-store",
                         });
 
                         if (res.ok) {
-                            // Mark synced; purgeSynced() cleans these up at end of cycle.
                             await updateRecord(uuid, { synced: true });
                             syncedCount++;
                         } else if (res.status === 419 || res.status === 401) {
-                            // CSRF/session expired — retryable, not a permanent failure.
                             console.warn("CSRF/session expired (", res.status, "); will retry.");
                             await updateRecord(uuid, { status: 'waiting' });
                             retryableCount++;
+                            await refreshCsrfToken();
+                            break; // stop this cycle; retry after backoff
                         } else if (res.status >= 400 && res.status < 500) {
-                            // Validation failure — remove from queue.
                             const body = await res.json().catch(() => ({}));
                             console.warn("Server rejected (4xx):", res.status, body);
                             await deletePending(uuid);
                             failedCount++;
                         } else {
-                            // 5xx — temporary. Revert to waiting and retry later.
                             await updateRecord(uuid, { status: 'waiting' });
                             retryableCount++;
                         }
                     } catch (err) {
-                        // Network error — stop this cycle, retry with backoff.
                         console.warn("Network error during sync:", err);
                         await updateRecord(record.uuid, { status: 'waiting' });
                         retryableCount++;
                         break;
                     }
                 }
+            } catch (err) {
+                console.error("Sync cycle error:", err);
+                retryableCount++;
             } finally {
-                // Purge any records that were marked synced during this cycle.
                 try { await purgeSynced(); } catch (e) { console.warn('purge failed', e); }
 
                 syncing = false;
@@ -656,14 +677,10 @@
                 syncNowBtn.textContent = "Sync Now";
                 await renderPendingTable();
 
-                if (retryableCount > 0 || (syncedCount === 0 && failedCount === 0 && navigator.onLine === false)) {
-                    // Exponential backoff with jitter (capped).
-                    backoffMs = Math.min(
-                        MAX_BACKOFF,
-                        (backoffMs || 5000) * 2 + Math.floor(Math.random() * 2000)
-                    );
+                if (retryableCount > 0) {
+                    scheduleBackoff();
                 } else {
-                    backoffMs = 0;
+                    clearBackoff();
                 }
 
                 if (syncedCount > 0) {
@@ -682,15 +699,22 @@
                         "Could not sync right now (server/session issue). Will retry automatically.",
                         "info"
                     );
+                } else if (failedCount > 0) {
+                    showStatus(
+                        `${failedCount} record${failedCount > 1 ? 's were' : ' was'} rejected by the server.`,
+                        "error"
+                    );
                 }
             }
         };
 
-        // Cross-tab lock: only one tab syncs at a time.
         if (navigator.locks && navigator.locks.request) {
             try {
                 await navigator.locks.request('kyc-sync', { ifAvailable: true }, async (lock) => {
-                    if (!lock) return; // another tab is syncing
+                    if (!lock) {
+                        console.debug("Another tab is syncing; skipping.");
+                        return;
+                    }
                     await runSync();
                 });
             } catch (err) {
@@ -740,12 +764,10 @@
                 `;
             }).join("");
         } finally {
-            // Allow next render on the next tick.
             setTimeout(() => { renderQueued = false; }, 0);
         }
     }
 
-    // Delegated click handler for Remove buttons (no inline onclick).
     pendingBody.addEventListener('click', async (e) => {
         const btn = e.target.closest('[data-remove-uuid]');
         if (!btn) return;
@@ -759,13 +781,13 @@
        Event Wiring
        ============================================================ */
     syncNowBtn.addEventListener("click", () => {
-        backoffMs = 0; // manual sync bypasses backoff
+        clearBackoff();
         syncPending();
     });
 
     window.addEventListener("online", () => {
         updateConnectionUI();
-        backoffMs = 0;
+        clearBackoff();
         showStatus("Back online — syncing pending records…", "info");
         syncPending();
     });
@@ -775,9 +797,8 @@
         showStatus("You're offline. Changes will be saved locally.", "info");
     });
 
-    // Periodic retry every 30 seconds (safety net).
     setInterval(() => {
-        if (navigator.onLine) syncPending();
+        if (navigator.onLine && !isBackedOff()) syncPending();
     }, 30000);
 
     // Boot
